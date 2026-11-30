@@ -30,6 +30,7 @@ async function main() {
   if (!root) return;
 
   void Sound.preload();
+  Sound.forceMuted = State.silent;
 
   // Before the island exists: its canvases size their bitmaps from the pixel
   // ratio once, so the zoom correction has to land first. If zoom was adjusted,
@@ -211,10 +212,10 @@ async function main() {
   }
 
   // Monday recap: app start (greeting over), an agent starting work, waking up.
-  const checkRecap = () => void Recap.check(island);
+  const checkRecap = () => { if (!State.silent) void Recap.check(island); };
   // What's new, once after an update: when the greeting is over, or a few
   // seconds in when there is no greeting (the card waits for a quiet island).
-  const whatsNew = () => void WhatsNew.launch(island);
+  const whatsNew = () => { if (!State.silent) void WhatsNew.launch(island); };
   island.onGreetingDone = () => {
     checkRecap();
     whatsNew();

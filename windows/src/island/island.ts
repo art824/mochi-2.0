@@ -256,6 +256,14 @@ export class Island {
         State.setSubtle(!State.subtle);
         State.notify();
       },
+      toggleSilent: () => {
+        // The click that turns it on is the last sound; the one that turns it off is heard.
+        if (!State.silent) Sound.play("blip");
+        State.setSilent(!State.silent);
+        Sound.forceMuted = State.silent;
+        if (!State.silent) Sound.play("blip");
+        State.notify();
+      },
       toggleDetach: () => {
         Sound.play("blip");
         State.setDetached(!State.detached);
@@ -869,6 +877,10 @@ export class Island {
     // approval) only brings up the compact island. Mochi shows it in the state's
     // colour and with its symbol; a click or the hover opens the card as usual.
     // `notice` is false for what you asked for yourself (shortcuts, the tray).
+    if (notice && State.silent && State.mode !== "expanded") {
+      // Silent mode: nothing comes up by itself, not even a card waiting for an answer.
+      return;
+    }
     if (notice && State.subtle && State.mode !== "expanded") {
       this.quietNotice();
       return;
@@ -919,7 +931,12 @@ export class Island {
    * (Arthur, 25/11). A dictation or an open wardrobe is not interrupted: then it only peeks.
    */
   showPill(id: string) {
-    if (State.paused) return;
+    if (State.paused || State.silent) return;
+    // Subtle mode: a notification only brings up the compact island.
+    if (State.subtle && State.mode !== "expanded") {
+      this.quietNotice();
+      return;
+    }
     if (this.dictActive || State.view !== "overview") {
       this.fsm.reveal();
       return;
@@ -930,6 +947,7 @@ export class Island {
 
   /** Music started playing: the compact island, without the peek sound (musicReveal). */
   revealSilently() {
+    if (State.silent) return;
     this.silentReveal = true;
     this.fsm.reveal();
     this.silentReveal = false;

@@ -270,6 +270,27 @@ class AppState {
       return false;
     }
   })();
+  /**
+   * Silent mode (header bell-slash button): nothing appears or sounds by itself —
+   * no notifications, no music, no peek, no sounds, and not even a card that
+   * waits for an answer (Arthur, 30/11: silent is always silent). Hover and
+   * click still open the island. Kept between runs.
+   */
+  silent = (() => {
+    try {
+      return localStorage.getItem("coucou.silent") === "1";
+    } catch {
+      return false;
+    }
+  })();
+  setSilent(on: boolean) {
+    this.silent = on;
+    try {
+      localStorage.setItem("coucou.silent", on ? "1" : "0");
+    } catch {
+      /* no storage: it just won't be remembered */
+    }
+  }
   setSubtle(on: boolean) {
     this.subtle = on;
     try {

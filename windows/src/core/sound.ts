@@ -18,6 +18,8 @@ export type SoundName = (typeof SOUND_NAMES)[number];
 
 class SoundEngine {
   enabled = true;
+  /** Silent mode: nothing plays, whatever Settings says. */
+  forceMuted = false;
   volume = 0.12;
 
   private ctx: AudioContext | null = null;
@@ -118,7 +120,7 @@ class SoundEngine {
   }
 
   play(name: SoundName | string) {
-    if (!this.enabled) return;
+    if (!this.enabled || this.forceMuted) return;
     const ctx = this.ctx;
     const master = this.master;
     const buf = this.buffers.get(name);

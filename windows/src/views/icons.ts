@@ -26,6 +26,8 @@ export const ICONS = {
   // pin (stroke): the header toggle that keeps the island open
   pinLine: "M9 3.5h6M10 3.5v5.2L7.5 12v1.5h9V12L14 8.7V3.5M12 13.5V20.5",
   // moon (stroke): the header toggle for subtle mode
+  // bell with a slash (stroke): the header toggle for silent mode
+  bellSlashLine: "M6 17.5h12l-1.4-2V10a4.6 4.6 0 0 0-7.6-3.5M6.9 10v5.5L6 17.5M10.5 20h3M4 4l16 16",
   moonLine: "M19.5 14.6A8 8 0 1 1 9.4 4.5a6.4 6.4 0 0 0 10.1 10.1z",
   speakerLine: "M3.8 9.4h3.4l4.6-3.9v13l-4.6-3.9H3.8zM15.4 9.1a4.2 4.2 0 0 1 0 5.8M18.3 6.4a8 8 0 0 1 0 11.2",
   speakerSlashLine: "M3.8 9.4h3.4l4.6-3.9v13l-4.6-3.9H3.8zM15.5 9.5l5 5M20.5 9.5l-5 5",

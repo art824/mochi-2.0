@@ -1981,6 +1981,21 @@
       "ko": "터미널 열기",
       "ja": "ターミナルを開く"
     },
+    "Silent mode": {
+      "zh-Hans": "静音模式",
+      "hi": "साइलेंट मोड",
+      "es": "Modo silencio",
+      "ar": "الوضع الصامت",
+      "fr": "Mode silencieux",
+      "bn": "নীরব মোড",
+      "pt-BR": "Modo silêncio",
+      "ru": "Беззвучный режим",
+      "id": "Mode senyap",
+      "de": "Stiller Modus",
+      "tr": "Sessiz mod",
+      "ko": "무음 모드",
+      "ja": "サイレントモード"
+    },
     "Hold to hide the island": {
       "zh-Hans": "按住以隐藏灵动岛",
       "hi": "द्वीप छिपाने के लिए दबाए रखें",

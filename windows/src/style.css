@@ -5090,3 +5090,15 @@ html[data-dir="rtl"] #views :is(.bubble, .reply .md-p, .reply .md-h, .reply .md-
     transition: opacity 0.2s;
   }
 }
+
+/* The bell with a slash (silent mode): lit and glowing while nothing may appear. */
+.header-actions button.silent svg {
+  transition: transform 0.35s cubic-bezier(0.3, 1.2, 0.4, 1), filter 0.2s ease-in-out;
+}
+.header-actions button.silent.on svg {
+  transform: rotate(-10deg) scale(1.08);
+  filter: drop-shadow(0 0 5px color-mix(in srgb, var(--ink) 55%, transparent));
+}
+@media (prefers-reduced-motion: no-preference) {
+  #header.enter .header-actions > :nth-last-child(7) { animation-delay: 0.06s; }
+}

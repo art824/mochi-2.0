@@ -52,6 +52,7 @@ export interface ViewActions {
   /** The header moon: subtle mode, where notices only show the compact island. */
   toggleSubtle(): void;
   /** The header arrow: Chrome mode, the island hangs below the top edge (tab strip stays free). */
+  toggleSilent(): void
   toggleDetach(): void;
   /** The header mic: starts a hands-free dictation (no key held). */
   startHandsFree(): void;
@@ -154,6 +155,7 @@ export function buildHeader(actions: ViewActions): ViewHost {
   const micBtn = h("button", { class: "mic", title: tl("Dictate hands-free"), onclick: () => actions.startHandsFree() }, svg(ICONS.micLine, 18, { stroke: 1.6 }));
   const recBtn = h("button", { class: "rec", title: tl("Record a call"), onclick: () => actions.toggleRecording() }, svg(ICONS.recordLine, 18, { stroke: 1.6 }));
   const pinBtn = h("button", { class: "pin", title: tl("Keep open"), onclick: () => actions.togglePin() }, svg(ICONS.pinLine, 18, { stroke: 1.6 }));
+  const silentBtn = h("button", { class: "silent", title: tl("Silent mode"), onclick: () => actions.toggleSilent() }, svg(ICONS.bellSlashLine, 18, { stroke: 1.6 }));
   const subtleBtn = h("button", { class: "subtle", title: tl("Subtle mode"), onclick: () => actions.toggleSubtle() }, svg(ICONS.moonLine, 18, { stroke: 1.6 }));
   const detachBtn = h("button", { class: "detach", title: tl("Detach from the top (Chrome mode)"), onclick: () => actions.toggleDetach() }, svg(ICONS.detachLine, 18, { stroke: 1.6 }));
   // Folds back to the compact island now, without waiting for the timer (the
@@ -200,6 +202,7 @@ export function buildHeader(actions: ViewActions): ViewHost {
       micBtn,
       recBtn,
       subtleBtn,
+      silentBtn,
       pinBtn,
       detachBtn,
       closeBtn,
@@ -267,6 +270,8 @@ export function buildHeader(actions: ViewActions): ViewHost {
       recBtn.classList.toggle("on", State.noteRecording);
       subtleBtn.classList.toggle("on", State.subtle);
       subtleBtn.setAttribute("aria-pressed", String(State.subtle));
+      silentBtn.classList.toggle("on", State.silent);
+      silentBtn.setAttribute("aria-pressed", String(State.silent));
       detachBtn.classList.toggle("on", State.detached);
       detachBtn.setAttribute("aria-pressed", String(State.detached));
       pinBtn.classList.toggle("on", State.isPinned);
