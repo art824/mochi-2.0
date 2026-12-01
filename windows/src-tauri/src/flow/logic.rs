@@ -113,12 +113,16 @@ impl KeyLogic {
         }
     }
 
+    /// Esc reaches here from every app. Hands-free goes on through it: an Esc that closes a
+    /// dialog elsewhere used to throw the whole dictation away (Arthur, 30/11/2026).
     pub fn escape(&mut self) -> Action {
-        if self.phase == Phase::Idle {
-            return Action::None;
+        match self.phase {
+            Phase::Idle | Phase::Locked => Action::None,
+            Phase::Holding { .. } | Phase::TapWait { .. } => {
+                self.phase = Phase::Idle;
+                Action::Cancel
+            }
         }
-        self.phase = Phase::Idle;
-        Action::Cancel
     }
 
     /// Called when the double-tap window may have run out.
@@ -416,10 +420,22 @@ mod tests {
         k.key_down(0.0);
         assert_eq!(k.other_key(), Action::Cancel);
         let mut k = KeyLogic::default();
-        k.lock();
-        assert_eq!(k.other_key(), Action::None); // typing while hands-free is fine
+        k.key_down(0.0);
         assert_eq!(k.escape(), Action::Cancel);
         assert_eq!(k.escape(), Action::None);
+    }
+
+    #[test]
+    fn hands_free_goes_on_through_typing_and_esc_until_the_key() {
+        let mut k = KeyLogic::default();
+        k.lock();
+        assert_eq!(k.other_key(), Action::None);
+        assert_eq!(k.escape(), Action::None);
+        assert_eq!(k.tick(100.0), Action::None);
+        assert_eq!(k.key_up(100.0), Action::None);
+        assert_eq!(k.phase(), Phase::Locked);
+        assert_eq!(k.key_down(101.0), Action::Finish);
+        assert!(!k.is_active());
     }
 
     #[test]

@@ -19,6 +19,7 @@ import {
 import { buildDiffCard } from "./diff";
 import { lastTextStep } from "../core/diff";
 import { Bridge } from "../core/bridge";
+import { Sound } from "../core/sound";
 import { buildRecap } from "./recap";
 import { buildWardrobe } from "./wardrobe";
 import { buildUpdate } from "./update";
@@ -49,6 +50,8 @@ export interface ViewActions {
   close(): void;
   /** The header pin: keeps the open island from folding away (Ctrl+P). */
   togglePin(): void;
+  /** The pin on the main card: keep this Mochi as the main one, or let the newest news take it. */
+  toggleMochiPin(): void;
   /** The header moon: subtle mode, where notices only show the compact island. */
   toggleSubtle(): void;
   /** The header arrow: Chrome mode, the island hangs below the top edge (tab strip stays free). */
@@ -324,6 +327,13 @@ function buildOverview(actions: ViewActions): ViewHost {
     svg(ICONS.arrowUpRight, 12),
   );
   const left = card(null, leftBody, jump);
+  const mochiPin = h(
+    "button",
+    { class: "mochi-pin", type: "button", title: tl("Keep this Mochi in front"), onclick: () => actions.toggleMochiPin() },
+    svg(ICONS.pinLine, 12, { stroke: 1.8 }),
+  );
+  mochiPin.addEventListener("mousedown", (e) => e.stopPropagation());
+  left.append(mochiPin);
   const pills = h("div", { class: "pills" });
   const right = card(null, pills);
   // Opened from a plan pill in the header: stands in for the left card.
@@ -630,6 +640,9 @@ function buildOverview(actions: ViewActions): ViewHost {
       // Since 25/11 every main card is wide, whatever it is; half only while the rail is hovered.
       const ownCard = mode === "spotify" || mode === "sessions" || mode === "notifs" || mode === "phone" ||
         mode === "media";
+      const pinnedHere = task != null && State.mochiPinned === task.id;
+      mochiPin.classList.toggle("on", pinnedHere);
+      mochiPin.title = pinnedHere ? t("Pinned: news shows, then this Mochi comes back") : t("Keep this Mochi in front");
       el.classList.toggle("sp", !peek);
       el.classList.toggle("peek", peek);
       jump.style.display = detailOpen || mode === "plan" || mode === "diff" || ownCard ? "none" : "";
@@ -642,7 +655,7 @@ function buildOverview(actions: ViewActions): ViewHost {
       shownSelection = State.cardSelection;
 
       const others = State.otherTasks.slice(0, 4);
-      const pillKey = others.map((t) => `${t.id}:${t.color}:${t.pillBadge ?? ""}`).join("|");
+      const pillKey = others.map((t) => `${t.id}:${t.color}:${t.pillBadge ?? ""}:${State.isMuted(t.id) ? 1 : 0}`).join("|");
       if (pillKey !== pillIds) {
         pillIds = pillKey;
         // One other pill on its own gets room to be bigger (style.css, ".pills.one").
@@ -652,6 +665,7 @@ function buildOverview(actions: ViewActions): ViewHost {
         for (const t of others) {
           if (t.id === SPOTIFY_ID) {
             spotifyPill = buildSpotifyPill(t, () => actions.setFocus(t.id));
+            spotifyPill.el.append(muteButton(t.id));
             pills.append(spotifyPill.el);
           } else {
             pills.append(buildPill(t, actions));
@@ -702,6 +716,7 @@ function buildPill(task: AgentTask, actions: ViewActions): HTMLElement {
     (pill.querySelector(".lbl") as HTMLElement).style.color = "";
   });
 
+  pill.append(muteButton(task.id));
   if (task.pillBadge) {
     const colors = { approval: "#F5A524", finished: "#22D3EE", error: "#F4505E" } as const;
     const icons = { approval: ICONS.bang, finished: ICONS.check, error: ICONS.xmark } as const;
@@ -711,6 +726,29 @@ function buildPill(task: AgentTask, actions: ViewActions): HTMLElement {
     pill.append(badge);
   }
   return pill;
+}
+
+/**
+ * The bell at a side pill's right, shown while the pills peek with their names (Arthur, 30/11/2026):
+ * a muted Mochi stays on the side, its news never brings it to the front.
+ */
+function muteButton(id: string): HTMLElement {
+  const muted = State.isMuted(id);
+  const btn = h(
+    "button",
+    {
+      class: muted ? "pill-mute on" : "pill-mute",
+      title: muted ? t("Muted: news stays on the side. Click to unmute") : t("Mute this Mochi"),
+      onclick: (e: Event) => {
+        e.stopPropagation();
+        Sound.play("blip");
+        State.toggleMuted(id);
+        State.notify();
+      },
+    },
+    svg(muted ? ICONS.bellSlashLine : ICONS.bellLine, 10, { stroke: 2 }),
+  );
+  return btn;
 }
 
 function lighten(hex: string, amount: number): string {

@@ -53,11 +53,117 @@ pub struct Chat {
     file: Option<std::path::PathBuf>,
 }
 
-/// Most messages kept on disk (a turn is two), so the file never grows without end.
-const KEEP_MESSAGES: usize = 200;
+/// Every turn stays on disk: the main chat never forgets (Arthur, 30/11/2026: "it should always
+/// remember everything, stored locally"). What goes to the model is the newest turns up to this
+/// many characters (about 50k tokens), whole turns only; older ones stay in the file, and what the
+/// user asked to keep for good lives in the memory file (`[[remember: …]]`), sent every turn.
+const HISTORY_BUDGET_CHARS: usize = 200_000;
 
 fn history_file() -> std::path::PathBuf {
     crate::settings::local_dir().join("chat-history.json")
+}
+
+/// Where "New chat" starts the window's thread: the turns before it are still remembered.
+fn view_file(history: &std::path::Path) -> std::path::PathBuf {
+    history.with_file_name("chat-view.txt")
+}
+
+fn memory_file() -> std::path::PathBuf {
+    crate::settings::local_dir().join("mochi-memory.txt")
+}
+
+/// The most the memory file sends with each turn.
+const MEMORY_MAX_CHARS: usize = 12_000;
+
+const MEMORY_HOWTO: &str = "You have a permanent memory on this computer. When the user tells you to remember something, \
+or how to behave from now on (a role, a style, a rule, a fact about them), add one line at the very end of your answer: \
+[[remember: the thing to keep, in one short sentence]]. It is saved for good and given back to you in every future conversation, \
+even after a restart; the user never sees that line. Use it only for what should last.";
+
+/// The `[[remember: …]]` lines of an answer: (the answer without them, what to keep).
+pub fn split_memories(answer: &str) -> (String, Vec<String>) {
+    let mut kept = Vec::new();
+    let mut out = String::with_capacity(answer.len());
+    let mut rest = answer;
+    while let Some(start) = rest.find("[[remember:") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + "[[remember:".len()..];
+        match after.find("]]") {
+            Some(end) => {
+                let note = after[..end].trim();
+                if !note.is_empty() {
+                    kept.push(note.to_string());
+                }
+                rest = &after[end + 2..];
+            }
+            // Still streaming, or never closed: hidden all the same.
+            None => {
+                rest = "";
+            }
+        }
+    }
+    out.push_str(rest);
+    (out.trim_end().to_string(), kept)
+}
+
+fn save_memories(notes: &[String]) {
+    if notes.is_empty() {
+        return;
+    }
+    let file = memory_file();
+    if let Some(dir) = file.parent() {
+        if crate::platform::ensure_private_dir(dir).is_err() {
+            return;
+        }
+    }
+    let mut text = std::fs::read_to_string(&file).unwrap_or_default();
+    for n in notes {
+        let line = format!("- {}", n.replace('\n', " "));
+        if !text.lines().any(|l| l.trim() == line.trim()) {
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str(&line);
+            text.push('\n');
+        }
+    }
+    let _ = std::fs::write(&file, text);
+    crate::log::line(format!("chat: {} note(s) kept in the Mochi memory", notes.len()));
+}
+
+/// What the user asked Mochi to keep, newest last; the newest win when it is too long.
+fn memories() -> Option<String> {
+    let raw = std::fs::read_to_string(memory_file()).ok()?;
+    let text = raw.trim_start_matches('\u{feff}').trim();
+    if text.is_empty() {
+        return None;
+    }
+    let skip = text.chars().count().saturating_sub(MEMORY_MAX_CHARS);
+    Some(text.chars().skip(skip).collect())
+}
+
+fn with_memory(base: String, notes: Option<String>) -> String {
+    let mut p = format!("{base}\n\n{MEMORY_HOWTO}");
+    if let Some(n) = notes {
+        p.push_str("\n\nWhat you keep in your permanent memory (follow it):\n");
+        p.push_str(&n);
+    }
+    p
+}
+
+/// The newest whole turns that fit the budget.
+fn within_budget(history: &[Value]) -> Vec<Value> {
+    let mut used = 0;
+    let mut start = history.len();
+    while start >= 2 {
+        let size: usize = history[start - 2..start].iter().map(|v| v.to_string().len()).sum();
+        if used + size > HISTORY_BUDGET_CHARS {
+            break;
+        }
+        used += size;
+        start -= 2;
+    }
+    history[start..].to_vec()
 }
 
 /// The turns saved by an earlier run. Anything that doesn't look exactly like
@@ -73,13 +179,11 @@ fn load_plain(file: &std::path::Path) -> Vec<Value> {
 }
 
 fn save_plain(file: &std::path::Path, plain: &[Value]) {
-    // Keep whole turns, newest last, so the file always starts with the user.
-    let start = plain.len().saturating_sub(KEEP_MESSAGES) / 2 * 2;
     let Some(dir) = file.parent() else { return };
     if crate::platform::ensure_private_dir(dir).is_err() {
         return;
     }
-    let Ok(json) = serde_json::to_string(&plain[start..]) else { return };
+    let Ok(json) = serde_json::to_string(plain) else { return };
     let tmp = file.with_extension("json.tmp");
     if std::fs::write(&tmp, json).is_ok() {
         let _ = std::fs::rename(&tmp, file);
@@ -147,6 +251,8 @@ struct Conversation {
     native: Vec<Value>,
     /// `{"role", "content": text}` turns, the same whoever answered.
     plain: Vec<Value>,
+    /// Where the window's thread starts ("New chat"); the turns before it are still sent.
+    view_from: usize,
 }
 
 /// What a provider needs to build one turn.
@@ -165,20 +271,34 @@ impl Chat {
         ensure_instructions_file();
         let file = history_file();
         let plain = load_plain(&file);
-        Chat { inner: Mutex::new(Conversation { plain, ..Default::default() }), file: Some(file) }
+        let view_from = std::fs::read_to_string(view_file(&file))
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .map(|n| n.min(plain.len()) / 2 * 2)
+            .unwrap_or(0);
+        Chat { inner: Mutex::new(Conversation { plain, view_from, ..Default::default() }), file: Some(file) }
     }
 
-    /// The remembered turns, for the chat window to show again.
+    /// The turns of the window's thread, for the chat window to show again.
     pub fn plain_turns(&self) -> Vec<Value> {
-        self.inner.lock().unwrap().plain.clone()
+        let c = self.inner.lock().unwrap();
+        c.plain[c.view_from.min(c.plain.len())..].to_vec()
     }
 
+    /// "New chat". The main chat only starts a new thread on screen: everything said before is
+    /// still remembered (it used to delete the whole history). The phone's chat, in memory only,
+    /// starts from nothing.
     pub fn reset(&self) {
         let mut c = self.inner.lock().unwrap();
         let epoch = c.epoch + 1;
-        *c = Conversation { epoch, ..Default::default() };
-        if let Some(file) = &self.file {
-            let _ = std::fs::remove_file(file);
+        match &self.file {
+            Some(file) => {
+                let plain = std::mem::take(&mut c.plain);
+                let view_from = plain.len();
+                *c = Conversation { epoch, plain, view_from, ..Default::default() };
+                let _ = std::fs::write(view_file(file), view_from.to_string());
+            }
+            None => *c = Conversation { epoch, ..Default::default() },
         }
     }
 
@@ -193,26 +313,30 @@ impl Chat {
         Turn {
             epoch: c.epoch,
             provider: provider.to_string(),
-            first: c.plain.is_empty(),
-            history: c.native.clone(),
+            first: c.plain.len() <= c.view_from,
+            history: within_budget(&c.native),
         }
     }
 
     /// Records a finished turn: the user message and the answer in the
     /// provider's format, and their plain text. Only a successful turn is
-    /// recorded, so the history always matches what the model saw.
-    pub fn commit(&self, turn: &Turn, user: Value, assistant: Value, user_text: &str, answer: &str) {
+    /// recorded, so the history always matches what the model saw. The `[[remember: …]]` lines
+    /// go to the permanent memory; the answer without them comes back, for the window to show.
+    pub fn commit(&self, turn: &Turn, user: Value, assistant: Value, user_text: &str, answer: &str) -> String {
+        let (shown, notes) = split_memories(answer);
         let mut c = self.inner.lock().unwrap();
         if c.epoch != turn.epoch || c.owner.as_deref() != Some(turn.provider.as_str()) {
-            return;
+            return shown;
         }
+        save_memories(&notes);
         c.native.push(user);
         c.native.push(assistant);
         c.plain.push(json!({ "role": "user", "content": user_text }));
-        c.plain.push(json!({ "role": "assistant", "content": answer }));
+        c.plain.push(json!({ "role": "assistant", "content": shown.clone() }));
         if let Some(file) = &self.file {
             save_plain(file, &c.plain);
         }
+        shown
     }
 }
 
@@ -229,6 +353,7 @@ pub fn system_prompt(web_search: bool) -> String {
     } else {
         base
     };
+    let base = with_memory(base, memories());
     // The user's own standing instructions come last, read fresh every turn.
     with_instructions(base, custom_instructions())
 }
@@ -466,7 +591,7 @@ mod tests {
     }
 
     #[test]
-    fn history_survives_a_restart_and_a_reset_forgets_it() {
+    fn history_survives_a_restart_and_new_chat_still_remembers_it() {
         let dir = std::env::temp_dir().join(format!("coucou-chat-test-{}", std::process::id()));
         let file = dir.join("chat-history.json");
         let _ = std::fs::remove_dir_all(&dir);
@@ -477,9 +602,31 @@ mod tests {
         assert_eq!(reloaded.len(), 2);
         assert_eq!(reloaded[0], json!({"role":"user","content":"Oi"}));
         assert_eq!(reloaded[1], json!({"role":"assistant","content":"Olá"}));
+        // New chat: the window starts empty, the model still gets what was said.
         chat.reset();
-        assert!(load_plain(&file).is_empty());
+        assert_eq!(load_plain(&file).len(), 2);
+        assert!(chat.plain_turns().is_empty());
+        let t = chat.begin("anthropic");
+        assert!(t.first);
+        assert_eq!(t.history.len(), 2);
+        // And after a restart too.
+        let again = Chat { inner: Mutex::new(Conversation { plain: load_plain(&file), view_from: 2, ..Default::default() }), file: Some(file.clone()) };
+        assert_eq!(again.begin("openai").history.len(), 2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remember_lines_are_hidden_and_kept() {
+        let (shown, notes) = split_memories("Ok, I'll act as a wrapper.\n[[remember: act as a wrapper]]");
+        assert_eq!(shown, "Ok, I'll act as a wrapper.");
+        assert_eq!(notes, vec!["act as a wrapper".to_string()]);
+        let (shown, notes) = split_memories("No notes here.");
+        assert_eq!(shown, "No notes here.");
+        assert!(notes.is_empty());
+        // While it streams, a half-written note is already hidden.
+        assert_eq!(split_memories("Sure. [[remember: be br").0, "Sure.");
+        let p = with_memory("base".into(), Some("- act as a wrapper".into()));
+        assert!(p.contains("[[remember:") && p.ends_with("- act as a wrapper"));
     }
 
     #[test]
@@ -495,19 +642,20 @@ mod tests {
     }
 
     #[test]
-    fn saved_history_is_capped_and_starts_with_the_user() {
+    fn everything_is_saved_and_the_newest_whole_turns_are_sent() {
         let dir = std::env::temp_dir().join(format!("coucou-chat-cap-{}", std::process::id()));
         let file = dir.join("h.json");
         let mut plain = Vec::new();
         for i in 0..150 {
-            plain.push(json!({"role":"user","content":format!("q{i}")}));
+            plain.push(json!({"role":"user","content":format!("q{i} {}", "x".repeat(2000))}));
             plain.push(json!({"role":"assistant","content":format!("a{i}")}));
         }
         save_plain(&file, &plain);
-        let back = load_plain(&file);
-        assert_eq!(back.len(), KEEP_MESSAGES);
-        assert_eq!(back[0]["role"], "user");
-        assert_eq!(back[back.len() - 1]["content"], "a149");
+        assert_eq!(load_plain(&file).len(), 300);
+        let sent = within_budget(&plain);
+        assert!(sent.len() < 300 && sent.len() % 2 == 0);
+        assert_eq!(sent[0]["role"], "user");
+        assert_eq!(sent[sent.len() - 1]["content"], "a149");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

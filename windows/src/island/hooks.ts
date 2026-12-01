@@ -84,40 +84,31 @@ function cancelStopTimer(id: string): boolean {
   return true;
 }
 
-/** The pill that was focused before another pill's alert borrowed the front. */
-let focusBeforeAlert: string | null = null;
-let alertPill: string | null = null;
+/**
+ * Whether the island would open for news now (subtle and silent modes only show the compact one).
+ */
+function newsOpens(): boolean {
+  return State.mode === "expanded" || !(State.subtle || State.silent);
+}
 
+/**
+ * Another pill's alert takes the front: it becomes the main Mochi (Arthur, 30/11/2026), or, with a
+ * Mochi pinned, borrows the front while the island shows it. Since 30/11 for every pill, whatever
+ * the "alerts from all pills" setting says: the alert used to open on the pill you had.
+ */
 function showsAlert(pill: string, focused: boolean): boolean {
   if (State.pendingApproval) return false;
   if (focused) return true;
-  if (!State.settings.alertsFromAllPills) return false;
+  if (State.isMuted(pill)) return false;
   if (State.mode === "expanded" && !["overview", "finished", "error", "empty"].includes(State.view)) {
     return false;
   }
-  if (focusBeforeAlert == null) focusBeforeAlert = State.focusId;
-  alertPill = pill;
-  State.setFocus(pill);
-  return true;
+  return State.claimFocus(pill, newsOpens());
 }
 
-/** True when the focus went back to the pill you had. */
+/** The island folded: the pinned Mochi comes back. True when the focus changed. */
 export function restoreAlertFocus(): boolean {
-  if (!focusBeforeAlert) return false;
-  const prev = focusBeforeAlert;
-  const borrowed = alertPill;
-  focusBeforeAlert = null;
-  alertPill = null;
-  if (
-    !State.pendingApproval &&
-    State.focusId === borrowed &&
-    borrowed !== prev &&
-    State.tasks.some((t) => t.id === prev)
-  ) {
-    State.setFocus(prev);
-    return true;
-  }
-  return false;
+  return State.restorePinnedFocus();
 }
 
 /** Events after which a pending permission request of the same session is moot. */
@@ -213,6 +204,27 @@ interface HookPayload {
   rate_limits?: unknown;
   /** SubagentStart / SubagentStop: "Explore", "general-purpose"…; "" for Claude Code's own helpers. */
   agent_type?: string;
+  /** SubagentStart / SubagentStop: that subagent's own id. */
+  agent_id?: string;
+}
+
+/**
+ * Subagents still running, per pill and session (Arthur, 30/11/2026): Claude Code ends its turn
+ * (Stop) while a background subagent goes on, and the session looked done. Until the last one
+ * stops, the session stays "working" and says how many are at it.
+ */
+const runningSubagents = new Map<string, Set<string>>();
+const subKey = (pill: string, session: string) => `${pill}|${session}`;
+let anonSubagent = 0;
+/** Sessions whose turn ended while subagents still ran: the last SubagentStop finishes them. */
+const stoppedWithSubagents = new Set<string>();
+
+function subagentsOf(pill: string, session: string): number {
+  return runningSubagents.get(subKey(pill, session))?.size ?? 0;
+}
+
+function subagentLine(n: number): string {
+  return n === 1 ? t("⋯ a subagent is still working") : t("⋯ {n} subagents still working").replace("{n}", String(n));
 }
 
 const PROJECT_ALIASES: Record<string, string> = {
@@ -533,6 +545,8 @@ function handleHook(island: Island, payload: HookPayload) {
     case "UserPromptSubmit": {
       ensurePill();
       supersedeStop();
+      // A new turn is running: a subagent ending later does not end it.
+      stoppedWithSubagents.delete(subKey(agentId, sessionId));
       clearFinalLine(agentId);
       State.updateTask(agentId, "thinking");
       // The field is `prompt`; reading `message` meant this step was always blank.
@@ -553,7 +567,13 @@ function handleHook(island: Island, payload: HookPayload) {
       if (isQuestion) {
         State.updateTask(agentId, "question");
         State.appendStep(agentId, stepLabel(tool, payload.tool_input ?? {}));
+        if (!focused && State.isMuted(agentId)) {
+          State.setPillBadge(agentId, "approval");
+          break;
+        }
         Sound.play("question");
+        // The island used to open on the pill you had (the yellow notifications Mochi, 30/11).
+        if (!focused) State.claimFocus(agentId, newsOpens());
         surface("overview", true);
       } else {
         State.updateTask(agentId, "working");
@@ -589,16 +609,27 @@ function handleHook(island: Island, payload: HookPayload) {
       if (lower.includes("rate limit") || lower.includes("limite d")) {
         supersedeStop();
         State.updateTask(agentId, "ratelimit");
+        State.claimFocus(agentId, false);
         Sound.play("rate");
       } else if (message.endsWith("?")) {
         supersedeStop();
         State.updateTask(agentId, "question");
         State.appendStep(agentId, message);
+        State.claimFocus(agentId, false);
       }
       break;
     }
 
     case "Stop": {
+      // A background subagent is still at it: the session is not done, whatever the turn says.
+      const subs = subagentsOf(agentId, sessionId);
+      if (subs > 0) {
+        cancelStopTimer(agentId);
+        stoppedWithSubagents.add(subKey(agentId, sessionId));
+        State.updateTask(agentId, "working");
+        State.appendStep(agentId, subagentLine(subs));
+        break;
+      }
       State.updateTask(agentId, "finished");
       // Claude Code puts the turn's answer in the Stop payload itself, so there is
       // no transcript to read (the relay does not even forward its path). Other
@@ -661,6 +692,8 @@ function handleHook(island: Island, payload: HookPayload) {
       // Nothing left for the timer to do, and it must not outlive the session: a
       // pill recreated within 5.2 s would be removed by it.
       cancelStopTimer(agentId);
+      runningSubagents.delete(subKey(agentId, sessionId));
+      stoppedWithSubagents.delete(subKey(agentId, sessionId));
       State.clearSessionDiffs(agentId);
       State.endSession(agentId, sessionId);
       if (isExternalAgent) {
@@ -677,17 +710,40 @@ function handleHook(island: Island, payload: HookPayload) {
       }
       break;
 
-    case "SubagentStart":
+    case "SubagentStart": {
+      const key = subKey(agentId, sessionId);
+      const set = runningSubagents.get(key) ?? new Set<string>();
+      set.add(payload.agent_id || `anon-${++anonSubagent}`);
+      runningSubagents.set(key, set);
       State.appendStep(agentId, t("+ subagent"));
       break;
+    }
 
-    case "SubagentStop":
+    case "SubagentStop": {
       // Claude Code's own helpers (the prompt suggestion after each turn) end
       // with a SubagentStop of empty agent_type and never start one. Shown, it
       // pushed the turn's last edit off the ticker a few seconds after Stop.
       if (payload.agent_type === "") break;
-      State.appendStep(agentId, t("• subagent done"));
+      const key = subKey(agentId, sessionId);
+      const set = runningSubagents.get(key);
+      if (set) {
+        if (payload.agent_id && set.has(payload.agent_id)) set.delete(payload.agent_id);
+        else set.delete(set.values().next().value as string);
+        if (set.size === 0) runningSubagents.delete(key);
+      }
+      const left = subagentsOf(agentId, sessionId);
+      State.appendStep(agentId, left > 0 ? subagentLine(left) : t("• subagent done"));
+      // The turn had already ended and this was the last one: now the session is really done.
+      if (left === 0 && State.sessionsOf(agentId).find((s) => s.id === sessionId)?.state === "working" &&
+        stoppedWithSubagents.delete(subKey(agentId, sessionId))) {
+        State.updateTask(agentId, "idle", sessionId);
+        if (!State.hasBusySession(agentId)) {
+          State.updateTask(agentId, "idle");
+          State.setPillBadge(agentId, null);
+        }
+      }
       break;
+    }
 
     case "PermissionRequest": {
       // Only Claude Code and the agents the relay can answer for (Codex, Copilot

@@ -174,7 +174,7 @@ pub async fn send(
     // Store the whole content — tool_use / tool_result blocks included — so the
     // next turn has the right context.
     let plain = chat::plain_question(turn.first, context.as_ref(), &query);
-    chat.commit(&turn, user, json!({ "role": "assistant", "content": blocks }), &plain, &text);
+    let text = chat.commit(&turn, user, json!({ "role": "assistant", "content": blocks }), &plain, &text);
     Ok(ChatReply { text })
 }
 

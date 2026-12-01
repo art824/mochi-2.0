@@ -34,7 +34,8 @@ export function handleNotif(island: NotifHost, e: NotifEvent, now = performance.
   t.state = "finished";
   t.steps = [notifLine(e)];
   t.stepIndex = 0;
-  if (now - lastAnnounce > ANNOUNCE_GAP_MS) {
+  const muted = State.isMuted(pill) && State.focusId !== pill;
+  if (!muted && now - lastAnnounce > ANNOUNCE_GAP_MS) {
     lastAnnounce = now;
     island.emote("happy");
     Sound.play("pop");

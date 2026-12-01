@@ -285,12 +285,15 @@ pub async fn send_with(
     let user = json!({ "role": "user", "content": user_text(turn.first, context.as_ref(), &query) });
     let body = request_body(model, &chat::system_prompt(false), &turn.history, &user);
 
-    let answer = stream(&base, server.key.as_deref(), model, &body, on_delta).await?;
+    // The hidden `[[remember: …]]` notes never show while the answer streams in.
+    let mut on_delta = on_delta;
+    let shown = move |visible: String| on_delta(chat::split_memories(&visible).0);
+    let answer = stream(&base, server.key.as_deref(), model, &body, shown).await?;
     if answer.is_empty() {
         return Err(t("No response text."));
     }
     let plain = chat::plain_question(turn.first, context.as_ref(), &query);
-    chat.commit(&turn, user, json!({ "role": "assistant", "content": answer }), &plain, &answer);
+    let answer = chat.commit(&turn, user, json!({ "role": "assistant", "content": answer }), &plain, &answer);
     Ok(ChatReply { text: answer })
 }
 

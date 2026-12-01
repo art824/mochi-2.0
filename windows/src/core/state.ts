@@ -414,6 +414,79 @@ class AppState {
   }
 
   /**
+   * The Mochi pinned as the main one (the pin on the main card, Arthur 30/11/2026). News from another
+   * pill still opens the island on that pill, and the pinned one comes back once the island folds.
+   */
+  pinnedPillId: string | null = (() => {
+    try {
+      return localStorage.getItem("coucou.pinnedPill") || null;
+    } catch {
+      return null;
+    }
+  })();
+  setPinnedPill(id: string | null) {
+    this.pinnedPillId = id;
+    try {
+      if (id) localStorage.setItem("coucou.pinnedPill", id);
+      else localStorage.removeItem("coucou.pinnedPill");
+    } catch {
+      /* no storage: it just won't be remembered */
+    }
+  }
+  /**
+   * Muted Mochis (the bell on a side pill, Arthur 30/11/2026): their news never makes them the main
+   * Mochi nor brings the island up; they stay on the side with a badge. Approvals still come through.
+   */
+  mutedPills: Set<string> = (() => {
+    try {
+      return new Set<string>(JSON.parse(localStorage.getItem("coucou.mutedPills") || "[]"));
+    } catch {
+      return new Set<string>();
+    }
+  })();
+  isMuted(id: string): boolean {
+    return this.mutedPills.has(id);
+  }
+  toggleMuted(id: string) {
+    if (this.mutedPills.has(id)) this.mutedPills.delete(id);
+    else this.mutedPills.add(id);
+    try {
+      localStorage.setItem("coucou.mutedPills", JSON.stringify([...this.mutedPills]));
+    } catch {
+      /* no storage: it just won't be remembered */
+    }
+  }
+
+  /** The pinned Mochi, while its pill exists. */
+  get mochiPinned(): string | null {
+    const id = this.pinnedPillId;
+    return id && this.tasks.some((t) => t.id === id) ? id : null;
+  }
+
+  /**
+   * News on a pill (a Claude Code turn or question, a notification, a new song or video): it becomes
+   * the main Mochi and stays so. With another Mochi pinned it only borrows the front when the island
+   * opens on it (`opening`); restorePinnedFocus gives the front back when the island folds.
+   * A card waiting for an answer keeps its pill in front.
+   */
+  claimFocus(id: string, opening: boolean): boolean {
+    if (this.isMuted(id) && this.focusId !== id) return false;
+    if (this.pendingApproval && this.pendingApproval.pillId !== id) return false;
+    const pinned = this.mochiPinned;
+    if (pinned && pinned !== id && !opening) return false;
+    if (this.focusId !== id) this.setFocus(id);
+    return true;
+  }
+
+  /** The island folded: the pinned Mochi takes the front again. True when it changed. */
+  restorePinnedFocus(): boolean {
+    const pinned = this.mochiPinned;
+    if (!pinned || this.focusId === pinned || this.pendingApproval) return false;
+    this.setFocus(pinned);
+    return true;
+  }
+
+  /**
    * A permission card or a question comes up: its pill comes to the front, and
    * the pill that was there is remembered (HookServer.focusBeforeApproval).
    */
@@ -446,11 +519,10 @@ class AppState {
       return;
     }
 
-    const previous = this.focusBeforeApproval;
+    // The pill that asked stays the main Mochi (it is the newest news), unless another one is pinned.
     this.focusBeforeApproval = null;
-    if (previous && this.focusId === req.pillId && this.tasks.some((t) => t.id === previous)) {
-      this.focusId = previous;
-    }
+    const pinned = this.mochiPinned;
+    if (pinned && this.focusId === req.pillId && pinned !== req.pillId) this.focusId = pinned;
     this.notify();
   }
 

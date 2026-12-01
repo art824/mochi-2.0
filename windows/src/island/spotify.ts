@@ -30,8 +30,12 @@ export function registerSpotifyHandlers(island: SpotifyHost) {
 /** A report from Rust (or the answer to a refresh). */
 export function applySpotify(island: SpotifyHost, next: SpotifyState) {
   const wasPlaying = State.spotifyPlaying;
+  const before = Spotify.state.track?.id ?? null;
   Spotify.state = next;
   syncPillName();
+  // A new song playing makes Spotify the main Mochi (Arthur, 30/11), unless another one is pinned.
+  const now = next.track?.id ?? null;
+  if (State.spotifyPlaying && now && now !== before && !isAd(next.track)) State.claimFocus(SPOTIFY_ID, false);
   // Only on not playing → playing (SpotifyController.setPlaying).
   if (!wasPlaying && State.spotifyPlaying && !State.paused && State.mode === "hidden") {
     island.revealSilently();

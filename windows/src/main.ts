@@ -70,7 +70,9 @@ async function main() {
   // Dictation feedback lives in the island now (the bottom pill never shows).
   await onEvent<{ phase: string; noteStartedAt?: number | null; announcement?: { text: string } | null }>("pill-state", (s) => island.onDictation(s));
   await onEvent<number[]>("pill-bands", (b) => island.onDictationBands(b));
-  await onEvent<{ pasted: boolean }>("dictation-done", (d) => island.onDictationDone(d));
+  await onEvent<{ pasted: boolean; kept?: boolean }>("dictation-done", (d) => island.onDictationDone(d));
+  // A dictation already under way when this page (re)loads shows at once, with its buttons.
+  island.resyncDictation();
 
   /** Pause has to reach Rust too, or the pollers keep calling out. */
   const setPaused = (on: boolean) => {

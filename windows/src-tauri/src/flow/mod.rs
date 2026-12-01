@@ -198,6 +198,12 @@ fn disable(app: &AppHandle, flow: &Arc<Flow>) {
 
 // ── The dictation thread ──────────────────────────────────────────────────────
 
+/// A dictation stopped without pasting (✕, Esc, another key) after this long is still transcribed and
+/// kept for the island's Copy, never thrown away (Arthur, 30/11/2026). Shorter is a tap or a shortcut.
+const KEEP_AFTER_SECS: f64 = 1.5;
+/// The longest take (the audio stops growing there): the dictation then ends on its own, kept.
+const MAX_LISTEN: Duration = Duration::from_secs(600);
+
 struct Listening {
     capture: audio::Capture,
     /// The other apps are silent while Coucou listens (hush.rs); dropped with it.
@@ -288,15 +294,30 @@ fn run(app: AppHandle, flow: Arc<Flow>, rx: mpsc::Receiver<(KeyEvent, Instant)>)
             }
             Action::Lock => pill::update(&app, |s| s.phase = "locked".into()),
             Action::Cancel => {
-                drop(listening.take());
-                pill::update(&app, |s| s.phase = "idle".into());
+                // Nothing listening: a second ✕ must not wipe the processing of the first one.
+                if let Some(l) = listening.take() {
+                    if l.started.elapsed().as_secs_f64() >= KEEP_AFTER_SECS {
+                        crate::log::line("flow: stopped without pasting, the words are kept for Copy");
+                        finish(&app, &flow, l, busy.clone(), false);
+                    } else {
+                        drop(l);
+                        pill::update(&app, |s| s.phase = "idle".into());
+                    }
+                }
             }
             Action::Finish => {
                 if let Some(l) = listening.take() {
-                    finish(&app, &flow, l, busy.clone());
+                    finish(&app, &flow, l, busy.clone(), true);
                 } else {
                     pill::update(&app, |s| s.phase = "idle".into());
                 }
+            }
+        }
+        if listening.as_ref().is_some_and(|l| l.started.elapsed() >= MAX_LISTEN) {
+            crate::log::line("flow: 10 minutes reached, the dictation ends and is kept for Copy");
+            logic.reset();
+            if let Some(l) = listening.take() {
+                finish(&app, &flow, l, busy.clone(), false);
             }
         }
         // The pill's dots, about 30 times a second while you speak.
@@ -392,9 +413,9 @@ fn begin(app: &AppHandle, flow: &Arc<Flow>) -> Option<Listening> {
     }
 }
 
-/// Stops listening and turns what was said into pasted text, on a worker
-/// thread so the key works again at once.
-fn finish(app: &AppHandle, flow: &Arc<Flow>, mut l: Listening, busy: Arc<AtomicBool>) {
+/// Stops listening and turns what was said into text, on a worker thread so the key works again at
+/// once. `paste_it` false: the text is only kept (history and the island's Copy), nothing is typed.
+fn finish(app: &AppHandle, flow: &Arc<Flow>, mut l: Listening, busy: Arc<AtomicBool>, paste_it: bool) {
     l.capture.stop();
     let seconds = l.started.elapsed().as_secs_f64();
     let (samples, peak) = {
@@ -411,6 +432,9 @@ fn finish(app: &AppHandle, flow: &Arc<Flow>, mut l: Listening, busy: Arc<AtomicB
         // (25/11). Now it says why, on screen and in the log.
         if samples.len() >= 16_000 / 4 {
             crate::log::line("flow: the microphone gave only silence");
+        }
+        // A stop without pasting (a shortcut held a while, Esc) says nothing about the microphone.
+        if paste_it && samples.len() >= 16_000 / 4 {
             pill::announce(
                 app,
                 "mic",
@@ -431,7 +455,7 @@ fn finish(app: &AppHandle, flow: &Arc<Flow>, mut l: Listening, busy: Arc<AtomicB
     let front = l.app.clone();
     std::thread::spawn(move || {
         busy.store(true, Ordering::Relaxed);
-        let result = process(&app, &flow, &samples, front.as_ref(), seconds);
+        let result = process(&app, &flow, &samples, front.as_ref(), seconds, paste_it);
         busy.store(false, Ordering::Relaxed);
         if let Err(err) = result {
             crate::log::line(format!("flow: {err}"));
@@ -450,7 +474,14 @@ fn settle(app: &AppHandle) {
     });
 }
 
-fn process(app: &AppHandle, flow: &Arc<Flow>, samples: &[f32], front: Option<&(String, String)>, seconds: f64) -> Result<(), String> {
+fn process(
+    app: &AppHandle,
+    flow: &Arc<Flow>,
+    samples: &[f32],
+    front: Option<&(String, String)>,
+    seconds: f64,
+    paste_it: bool,
+) -> Result<(), String> {
     let started = Instant::now();
     let transcript = speech::transcribe(samples).ok_or("the voice model is not loaded")?;
     let raw = transcript.text.trim().to_string();
@@ -475,9 +506,13 @@ fn process(app: &AppHandle, flow: &Arc<Flow>, samples: &[f32], front: Option<&(S
     let final_text = text::finish(&written, &prepared.snippets);
     crate::log::line(format!("flow: {} words in {:?}", text::word_count(&final_text), started.elapsed()));
 
-    os::wait_key_released(&key);
-    let terminal = front.is_some_and(|(id, _)| is_terminal(id));
-    let outcome = paste::paste(&final_text, terminal);
+    let outcome = if paste_it {
+        os::wait_key_released(&key);
+        let terminal = front.is_some_and(|(id, _)| is_terminal(id));
+        Some(paste::paste(&final_text, terminal))
+    } else {
+        None
+    };
     let entry = {
         let mut store = flow.store.lock().unwrap();
         store.record(&final_text, front.map(|(_, n)| n.as_str()), seconds, store::today(), store::now_ms())
@@ -488,8 +523,15 @@ fn process(app: &AppHandle, flow: &Arc<Flow>, samples: &[f32], front: Option<&(S
     let _ = app.emit_to(
         crate::island::WINDOW_LABEL,
         "dictation-done",
-        serde_json::json!({ "pasted": matches!(outcome, paste::Outcome::Pasted) }),
+        serde_json::json!({
+            "pasted": matches!(outcome, Some(paste::Outcome::Pasted)),
+            "kept": outcome.is_none(),
+        }),
     );
+    let Some(outcome) = outcome else {
+        settle(app);
+        return Ok(());
+    };
     match outcome {
         paste::Outcome::Pasted => settle(app),
         paste::Outcome::Copied => {
@@ -772,7 +814,15 @@ pub fn pill_action(app: AppHandle, flow: State<Arc<Flow>>, action: String, id: O
     match action.as_str() {
         "dictate" => {
             if flow.running.lock().unwrap().is_none() {
-                // Dictation off: the pill only shows for a call or a message.
+                // Dictation off: the button used to do nothing at all.
+                pill::announce(
+                    &app,
+                    "mic",
+                    "#F7B32B",
+                    t("Dictation is off: turn it on in Coucou → Settings → Dictation."),
+                    Some((t("Open Settings"), "openSettings")),
+                    8,
+                );
                 return;
             }
             flow.send(KeyEvent::HandsFree);

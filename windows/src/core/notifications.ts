@@ -20,10 +20,12 @@ export interface NotifEvent {
 
 export interface NotifItem extends NotifEvent {
   at: number;
+  /** Clicked in the card (its row or its text). Until then its row shows the unread dot. */
+  read?: boolean;
 }
 
-/** Each card keeps the last few, newest first. */
-export const NOTIF_KEEP = 6;
+/** Each card keeps the last ones for its list on the right, newest first (memory only). */
+export const NOTIF_KEEP = 20;
 
 /** Per pill: the recent notifications, and which one the card shows big (null: the newest). */
 export const Notifs: {
@@ -45,6 +47,11 @@ export function pushNotif(e: NotifEvent, now = Date.now()): void {
   Notifs.byPill[pill] = [{ ...e, at: now }, ...recentNotifs(pill)].slice(0, NOTIF_KEEP);
   // A new one always comes up big.
   Notifs.shown[pill] = null;
+}
+
+export function markNotifRead(pill: string, index: number): void {
+  const item = recentNotifs(pill)[index];
+  if (item) item.read = true;
 }
 
 /** The pill's one line: "WhatsApp · Ana", or just the app when the toast had no title. */

@@ -228,7 +228,7 @@ export class Island {
       setView: (v) => this.setView(v),
       cancelDrop: () => this.discardDrop(),
       collapse: () => this.dismiss(),
-      close: () => this.collapse(),
+      close: () => this.closeNow(),
       startHandsFree: () => {
         Sound.play("blip");
         // The bars live on the compact island, and an open island shows no indicator:
@@ -250,6 +250,13 @@ export class Island {
         if (State.pendingApproval) return;
         Sound.play("blip");
         this.setPinned(!State.isPinned);
+      },
+      toggleMochiPin: () => {
+        const id = State.focusTask?.id;
+        if (!id) return;
+        Sound.play("blip");
+        State.setPinnedPill(State.mochiPinned === id ? null : id);
+        State.notify();
       },
       toggleSubtle: () => {
         Sound.play("blip");
@@ -476,9 +483,9 @@ export class Island {
       e.stopPropagation();
       void this.copyDictation();
     });
-    // Hands-free (no key held): cancel on the left, paste on the right.
-    const handsFreeBtn = (cls: string, text: string, action: "cancel" | "finish") => {
-      const b = h("button", { class: cls, type: "button", text }) as HTMLButtonElement;
+    // Hands-free (no key held): ✕ stops without pasting (the words stay for Copy), Done pastes.
+    const handsFreeBtn = (cls: string, action: "cancel" | "finish", title: string, ...kids: HTMLElement[]) => {
+      const b = h("button", { class: cls, type: "button", title }, ...kids) as HTMLButtonElement;
       b.addEventListener("mousedown", (e) => e.stopPropagation());
       b.addEventListener("click", (e) => {
         e.stopPropagation();
@@ -486,9 +493,12 @@ export class Island {
       });
       return b;
     };
+    this.dictClock = h("span", { class: "dclock" });
     this.dictEl = h("div", { id: "island-dictation" },
-      handsFreeBtn("dcancel", "✕", "cancel"), ...this.dictBars, prog, check, this.dictLabel, this.dictCopy,
-      handsFreeBtn("dfinish", "✓", "finish"));
+      handsFreeBtn("dcancel", "cancel", "Stop without pasting (your words stay ready to copy)", h("span", { text: "✕" })),
+      ...this.dictBars, prog, check, this.dictLabel, this.dictClock, this.dictCopy,
+      handsFreeBtn("dfinish", "finish", "Paste now (the dictation key does it too)",
+        h("span", { class: "dfin-icon", text: "✓" }), h("span", { class: "dfin-text", text: "Done" })));
     this.islandEl.append(this.dictEl);
 
     // A call being recorded (Notetaker): a red dot, the clock and Stop, on the compact island.
@@ -517,7 +527,14 @@ export class Island {
   private dictDone = false;
   /** The microphone is open right now (listening or hands-free). */
   private dictListening = false;
+  /** Hands-free (Rust's "locked"): the ✕ / Done buttons and the clock show. */
+  private dictLocked = false;
   private dictDoneTimer: number | null = null;
+  private dictClock!: HTMLElement;
+  private dictLockedAt: number | null = null;
+  private dictClockTimer: number | null = null;
+  /** The bands brought a lost dictation back and asked Rust for its phase: once at a time. */
+  private dictResyncing = false;
 
   // ── Recording a call (the Notetaker) ────────────────────────────────────────
 
@@ -595,7 +612,7 @@ export class Island {
   private dictShow(kind: "listen" | "think" | "done" | "note", label = "") {
     // Follows the island if it opened or closed under a dictation already under way.
     this.dictOver = State.mode === "expanded";
-    this.dictEl.className = `s-${kind}${this.dictOver ? " over" : ""}`;
+    this.dictEl.className = `s-${kind}${this.dictOver ? " over" : ""}${this.dictLocked ? " locked" : ""}`;
     this.dictLabel.textContent = label;
     if (kind !== "listen") for (const b of this.dictBars) b.style.height = "4px";
   }
@@ -621,6 +638,7 @@ export class Island {
     this.dictDoneTimer = null;
     this.dictDone = false;
     this.dictCopy.textContent = "Copy";
+    this.setDictLocked(false);
     if (!this.dictActive) return;
     this.dictActive = false;
     // A chip over an open card leaves it open: the dictation did not open the island.
@@ -631,6 +649,33 @@ export class Island {
     this.syncRec();
     this.fsm.hold = false;
     if (!wasOver && !this.fsm.pinned && !this.wasInIsland) this.fsm.fold(foldSeconds);
+  }
+
+  /**
+   * The island opened or folded under a dictation: it follows, as the chip over the open card or
+   * the cover over the compact island. Opening it used to end the indicator while Rust kept
+   * listening hands-free, with no ✕ / ✓ left to stop it (Arthur, 30/11/2026).
+   */
+  private dictRefit() {
+    if (!this.dictActive) return;
+    this.dictOver = State.mode === "expanded";
+    this.dictEl.classList.toggle("over", this.dictOver);
+  }
+
+  /** Hands-free on or off: the buttons and the clock of the time spoken. */
+  private setDictLocked(on: boolean) {
+    if (on === this.dictLocked) return;
+    this.dictLocked = on;
+    this.dictEl.classList.toggle("locked", on);
+    if (this.dictClockTimer != null) window.clearInterval(this.dictClockTimer);
+    this.dictClockTimer = null;
+    this.dictLockedAt = on ? Date.now() : null;
+    this.dictClock.textContent = on ? clock(0) : "";
+    if (on) {
+      this.dictClockTimer = window.setInterval(() => {
+        if (this.dictLockedAt != null) this.dictClock.textContent = clock((Date.now() - this.dictLockedAt) / 1000);
+      }, 1000);
+    }
   }
 
   private armDictDone(ms: number) {
@@ -657,11 +702,14 @@ export class Island {
       if (!this.dictStart()) return;
       if (listening) {
         this.dictShow("listen", s.phase === "locked" ? "hands-free" : "");
-        this.dictEl.classList.toggle("locked", s.phase === "locked");
+        this.setDictLocked(s.phase === "locked");
+      } else {
+        this.setDictLocked(false);
+        this.dictShow("think", "processing");
       }
-      else this.dictShow("think", "processing");
       return;
     }
+    this.setDictLocked(false);
     // The check mark and Copy hold the island: the rest of the pill's states wait.
     if (this.dictDone) return;
     const note = s.phase === "copied" || s.phase === "failed" || s.phase === "pastedAgain" || s.announcement != null;
@@ -675,14 +723,27 @@ export class Island {
     }
   }
 
-  /** The words were pasted (or only copied): the bar becomes a check mark, with Copy. */
-  onDictationDone(d: { pasted: boolean }) {
+  /**
+   * The words were pasted, only copied, or kept without pasting (✕, Esc, 10 minutes): the bar
+   * becomes a check mark, with Copy. Kept words wait longer, since nothing was typed anywhere.
+   */
+  onDictationDone(d: { pasted: boolean; kept?: boolean }) {
     // The user is already speaking again: the new dictation owns the island.
     if (this.dictListening) return;
     if (!this.dictStart()) return;
     this.dictDone = true;
-    this.dictShow("done", d.pasted ? "" : "on clipboard");
-    this.armDictDone(8000);
+    this.dictShow("done", d.kept ? "not pasted" : d.pasted ? "" : "on clipboard");
+    this.armDictDone(d.kept ? 20_000 : 8000);
+  }
+
+  /** Asks Rust what the dictation is doing (one question at a time) and shows it. */
+  resyncDictation() {
+    if (this.dictResyncing) return;
+    this.dictResyncing = true;
+    void FlowBridge.pillState().then((s) => {
+      this.dictResyncing = false;
+      if (s) this.onDictation(s);
+    });
   }
 
   /** The Copy button: the whole dictation onto the clipboard. */
@@ -694,6 +755,15 @@ export class Island {
 
   /** The nine bands of the voice, about 30 times a second while it is heard. */
   onDictationBands(levels: number[]) {
+    // The bands come only while the microphone is open. A dictation the island lost (a reload,
+    // something that hid it) is put back at once, and Rust is asked whether it is hands-free.
+    if ((!this.dictActive || State.mode === "hidden") && !State.paused) {
+      this.dictListening = true;
+      this.dictDone = false;
+      this.dictStart();
+      this.dictShow("listen", this.dictLocked ? "hands-free" : "");
+      this.resyncDictation();
+    }
     if (!this.dictActive) return;
     this.kickDictWatchdog();
     this.dictBars.forEach((b, i) => {
@@ -716,6 +786,7 @@ export class Island {
           this.setMode("hidden");
           break;
         case "petit":
+          this.edgeGuard = false;
           if (from === "coucou") this.greeting.interrupt();
           else if (from === "hidden" && !this.silentReveal) Sound.play("peek");
           this.setMode("compact");
@@ -723,6 +794,7 @@ export class Island {
           if (!this.wasInIsland) this.fsm.mouseLeft();
           break;
         case "home":
+          this.edgeGuard = false;
           this.expand(this.openingView());
           if (!this.wasInIsland) this.fsm.mouseLeft();
           // Hooks may have been installed in a terminal since: the idle cards
@@ -749,9 +821,9 @@ export class Island {
     const prev = State.mode;
     if (mode === prev) return;
     State.mode = mode;
-    // A card opening (a click, an alert) takes the island over: the dictation
-    // overlay must never sit on top of it, nor keep the island pinned.
-    if (mode === "expanded") this.dictEnd();
+    // A card opening (a click, an alert) is never covered: a dictation under way becomes the
+    // small chip in the header's middle, and covers the compact island again once it folds.
+    this.dictRefit();
     this.syncRec();
     if (mode === "expanded") {
       Sound.play("open");
@@ -871,6 +943,41 @@ export class Island {
     this.fsm.fold(this.fsm.strictPetitDelay);
   }
 
+  /**
+   * The ✕ on the open island: straight to hidden, no compact island for a few seconds (Arthur,
+   * 30/11/2026), so whatever is behind the notch can be clicked. The pointer is then on the top
+   * edge: it does not wake the island again, even sliding along the edge, until it has gone down
+   * away from it and comes back (edgeGuard).
+   */
+  closeNow() {
+    if (State.pendingApproval || this.dictActive) {
+      this.collapse();
+      return;
+    }
+    State.isPinned = false;
+    this.fsm.pinned = false;
+    this.edgeGuard = true;
+    this.fsm.forceHidden();
+  }
+
+  /** Set by the ✕: the top edge does not wake the island until the pointer has left it downward. */
+  private edgeGuard = false;
+
+  /** How far down (window px) the pointer must be for the edge to count as left. */
+  private edgeReleaseY(): number {
+    return this.collapsed ? 3 : (this.closedShows ? CLOSED_H : 6) + 10;
+  }
+
+  /** The pointer is at `y`: true when the edge guard still keeps the island shut. */
+  private edgeBlocks(y: number): boolean {
+    if (!this.edgeGuard) return false;
+    if (y >= this.edgeReleaseY()) {
+      this.edgeGuard = false;
+      return false;
+    }
+    return true;
+  }
+
   /** Alert from the hook server: open on this view. Pinned alerts never auto-close. */
   alert(view: IslandViewName, notice = false) {
     // Subtle mode: a notice (a session finished, an error, a question, an
@@ -931,17 +1038,26 @@ export class Island {
    * (Arthur, 25/11). A dictation or an open wardrobe is not interrupted: then it only peeks.
    */
   showPill(id: string) {
-    if (State.paused || State.silent) return;
+    if (State.paused) return;
+    // A muted Mochi stays on the side: no focus, no island (its badge says there is news).
+    if (State.isMuted(id) && State.focusId !== id) return;
+    // Silent: nothing comes up, but the newest news is still the main Mochi (unless one is pinned).
+    if (State.silent) {
+      State.claimFocus(id, false);
+      return;
+    }
     // Subtle mode: a notification only brings up the compact island.
     if (State.subtle && State.mode !== "expanded") {
+      State.claimFocus(id, false);
       this.quietNotice();
       return;
     }
     if (this.dictActive || State.view !== "overview") {
+      State.claimFocus(id, State.mode === "expanded");
       this.fsm.reveal();
       return;
     }
-    State.setFocus(id);
+    State.claimFocus(id, true);
     this.fsm.forceHome();
   }
 
@@ -1387,7 +1503,8 @@ export class Island {
 
   /** The pointer is on the folded window (Rust's `closed-hover`): the island wakes. */
   wakeFromClosed() {
-    if (State.mode !== "hidden") return;
+    // Behind the ✕'s edge guard the page's own pointer events decide (they know where it is).
+    if (State.mode !== "hidden" || this.edgeGuard) return;
     Sound.resume();
     this.fsm.mouseEntered();
   }
@@ -1443,9 +1560,9 @@ export class Island {
   private wireInput() {
     // Folded, the window is only the closed island (or the wake strip): the
     // pointer coming onto it is all there is to hear, and it wakes the island.
-    const wake = () => {
+    const wake = (e: MouseEvent) => {
       Sound.resume();
-      if (State.mode === "hidden") {
+      if (State.mode === "hidden" && !this.edgeBlocks(e.clientY)) {
         if (!this.hoverLogged) {
           this.hoverLogged = true;
           void Bridge.log("island hover on the folded strip: waiting to show");
@@ -1454,18 +1571,23 @@ export class Island {
       }
     };
     this.wakeStrip.addEventListener("mouseenter", wake);
-    this.root.addEventListener("mouseover", () => {
-      if (this.collapsed) wake();
+    this.root.addEventListener("mouseover", (e) => {
+      if (this.collapsed) wake(e);
+    });
+    this.root.addEventListener("mousemove", (e) => {
+      if (this.collapsed && this.edgeGuard) wake(e);
     });
     // Folded, a click on the strip opens the island at once, hover wait or not.
     this.root.addEventListener("mousedown", (e) => {
-      if (State.mode !== "hidden" || e.button !== 0) return;
+      if (State.mode !== "hidden" || e.button !== 0 || this.edgeBlocks(e.clientY)) return;
       Sound.resume();
       void Bridge.log("island click on the folded strip: opening");
       this.fsm.clickHidden();
     });
     // Folded, leaving the strip cancels the wait before the island shows.
-    this.root.addEventListener("mouseleave", () => {
+    this.root.addEventListener("mouseleave", (e) => {
+      // Leaving the folded window downward counts as leaving the edge.
+      if (this.collapsed) this.edgeBlocks(e.clientY);
       if (this.hoverLogged) void Bridge.log("island pointer left the strip");
       this.hoverLogged = false;
       if (State.mode === "hidden") this.fsm.mouseLeft();
@@ -1594,7 +1716,9 @@ export class Island {
     // the pointer as still outside.
     const wasIn = this.wasInIsland;
     this.wasInIsland = inIsland;
-    if (inIsland && !wasIn) {
+    const edgeHeld = State.mode === "hidden" && this.edgeBlocks(y);
+    if (inIsland && edgeHeld) this.wasInIsland = false; // re-checked as it moves
+    else if (inIsland && !wasIn) {
       if (this.fsm.state === "coucou") this.greeting.hover();
       this.fsm.mouseEntered();
     }
