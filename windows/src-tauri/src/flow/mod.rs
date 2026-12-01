@@ -10,6 +10,7 @@
 
 pub mod cleanup;
 pub mod hush;
+pub mod live;
 pub mod logic;
 pub mod paste;
 pub mod pill;
@@ -209,6 +210,8 @@ struct Listening {
     /// The other apps are silent while Coucou listens (hush.rs); dropped with it.
     _hush: Option<hush::Guard>,
     take: Arc<Mutex<audio::Take>>,
+    /// The words of what is already said, worked out while you speak (live.rs).
+    live: live::Live,
     started: Instant,
     app: Option<(String, String)>,
 }
@@ -394,7 +397,8 @@ fn begin(app: &AppHandle, flow: &Arc<Flow>) -> Option<Listening> {
             let app_front = os::foreground_app().filter(|(id, _)| !is_shell(id));
             pill::update(app, |s| s.phase = "listening".into());
             let quiet = flow.store.lock().unwrap().prefs.mute_others;
-            Some(Listening { capture, _hush: hush::hush(quiet), take, started: Instant::now(), app: app_front })
+            let live = live::Live::start(take.clone());
+            Some(Listening { capture, _hush: hush::hush(quiet), take, live, started: Instant::now(), app: app_front })
         }
         Err(err) => {
             crate::log::line(format!("flow: microphone: {err}"));
@@ -415,11 +419,12 @@ fn begin(app: &AppHandle, flow: &Arc<Flow>) -> Option<Listening> {
 
 /// Stops listening and turns what was said into text, on a worker thread so the key works again at
 /// once. `paste_it` false: the text is only kept (history and the island's Copy), nothing is typed.
-fn finish(app: &AppHandle, flow: &Arc<Flow>, mut l: Listening, busy: Arc<AtomicBool>, paste_it: bool) {
-    l.capture.stop();
-    let seconds = l.started.elapsed().as_secs_f64();
+fn finish(app: &AppHandle, flow: &Arc<Flow>, l: Listening, busy: Arc<AtomicBool>, paste_it: bool) {
+    let Listening { mut capture, _hush, take, live, started, app: front } = l;
+    capture.stop();
+    let seconds = started.elapsed().as_secs_f64();
     let (samples, peak) = {
-        let mut t = l.take.lock().unwrap();
+        let mut t = take.lock().unwrap();
         (std::mem::take(&mut t.samples), t.peak)
     };
     crate::log::line(format!(
@@ -452,10 +457,17 @@ fn finish(app: &AppHandle, flow: &Arc<Flow>, mut l: Listening, busy: Arc<AtomicB
     pill::update(app, |s| s.phase = "thinking".into());
     let app = app.clone();
     let flow = flow.clone();
-    let front = l.app.clone();
     std::thread::spawn(move || {
         busy.store(true, Ordering::Relaxed);
-        let result = process(&app, &flow, &samples, front.as_ref(), seconds, paste_it);
+        // What was said up to the last pause is already words: only the rest goes to the model now.
+        let (upto, said) = live.finish();
+        let rest = &samples[upto.min(samples.len())..];
+        crate::log::line(format!(
+            "flow: {:.1}s already written while you spoke, {:.1}s left",
+            upto.min(samples.len()) as f64 / 16_000.0,
+            rest.len() as f64 / 16_000.0
+        ));
+        let result = process(&app, &flow, &said, rest, front.as_ref(), seconds, paste_it);
         busy.store(false, Ordering::Relaxed);
         if let Err(err) = result {
             crate::log::line(format!("flow: {err}"));
@@ -477,6 +489,7 @@ fn settle(app: &AppHandle) {
 fn process(
     app: &AppHandle,
     flow: &Arc<Flow>,
+    said: &str,
     samples: &[f32],
     front: Option<&(String, String)>,
     seconds: f64,
@@ -484,7 +497,7 @@ fn process(
 ) -> Result<(), String> {
     let started = Instant::now();
     let transcript = speech::transcribe(samples).ok_or("the voice model is not loaded")?;
-    let raw = transcript.text.trim().to_string();
+    let raw = [said.trim(), transcript.text.trim()].iter().filter(|x| !x.is_empty()).cloned().collect::<Vec<_>>().join(" ");
     if raw.is_empty() {
         crate::log::line(format!("flow: the model heard no words ({:?})", started.elapsed()));
         settle(app);

@@ -627,7 +627,13 @@ export class Island {
     if (this.dictWatchdog != null) window.clearTimeout(this.dictWatchdog);
     this.dictWatchdog = window.setTimeout(() => {
       this.dictWatchdog = null;
-      this.dictEnd(0.4);
+      // A long dictation can still be turning into words after 90 s (01/12/2026: the island folded
+      // at 90 s, the words came at 180 s, and their Copy button was never seen). Ask Rust first.
+      void FlowBridge.pillState().then((s) => {
+        const working = s != null && (s.phase === "thinking" || s.phase === "listening" || s.phase === "locked");
+        if (working && this.dictActive) this.kickDictWatchdog();
+        else this.dictEnd(0.4);
+      }, () => this.dictEnd(0.4));
     }, 90_000);
   }
 

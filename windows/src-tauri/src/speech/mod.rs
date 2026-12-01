@@ -430,6 +430,9 @@ pub fn transcribe(samples: &[f32]) -> Option<Transcript> {
         if chunk.len() < (SAMPLE_RATE as usize) / 4 {
             continue;
         }
+        // The model is in use: its memory must not be handed back to Windows under a long
+        // transcription (01/12/2026: trimmed 90 s into one, which then took 180 s).
+        touch();
         let stream = rec.create_stream();
         let audio = padded(chunk);
         stream.accept_waveform(SAMPLE_RATE as i32, &audio);
